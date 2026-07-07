@@ -1,0 +1,117 @@
+# FridgeFusion 🍳 - AI-Powered Smart Kitchen Assistant
+
+**FridgeFusion** is a Python-based Streamlit app that transforms your fridge contents into personalized recipe suggestions. It reduces food waste, supports dietary preferences, and offers offline fallback recipes when external APIs are unavailable.
+
+## 🌟 Overview
+
+FridgeFusion helps users create meals from available ingredients by combining image-based ingredient detection, AI-generated recipes, and a robust fallback system.
+
+### Why this project exists
+- Reduce food waste by using what you already have
+- Offer creative recipe ideas from fridge contents
+- Support dietary goals such as weight loss, fitness, vegetarian, and diabetic-friendly options
+- Provide stable experience even when AI APIs fail
+
+## 🔥 Key Features
+
+- Image-based ingredient recognition
+- Manual ingredient input and editing
+- AI-powered recipe generation
+- Diet and budget preferences
+- Multiple recipe suggestions
+- PDF recipe export
+- Offline fallback recipes when the API is unavailable
+- User-friendly Streamlit interface
+
+## 🏗️ Recommended files
+
+- `app_upgraded.py` — Recommended main entry point with the latest upgraded feature set
+- `app_enhanced.py` — Enhanced version with modern UI and camera support
+- `app.py` — Original basic application version
+- `utils.py` — Helper functions and error handling
+- `fallback_recipes.py` — Offline recipe database and fallback logic
+- `openai.py` — Alternative API integration module
+
+## 📁 Project Structure
+
+```
+fridgefusion-st-main/
+├── app.py
+├── app_enhanced.py
+├── app_upgraded.py
+├── utils.py
+├── fallback_recipes.py
+├── openai.py
+├── requirements.txt
+├── .env
+└── data/
+```
+
+## 🛠️ Setup Instructions
+
+### 1. Install Python dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+### 2. Configure the API key
+
+Create a `.env` file in the project root and add your API key:
+
+```env
+GROQ_API_KEY=your_api_key_here
+```
+
+If your version requires `GEMINI_API_KEY`, add:
+
+```env
+GEMINI_API_KEY=your_api_key_here
+```
+
+### 3. Run the app
+
+Recommended mode:
+
+```bash
+python -m streamlit run app_upgraded.py
+```
+
+Alternative options:
+
+```bash
+python -m streamlit run app_enhanced.py
+python -m streamlit run app.py
+```
+
+## 🚀 How to Use
+
+1. Upload a fridge image or enter ingredients manually
+2. Review and edit detected ingredients
+3. Choose dietary preferences and recipe count
+4. Generate personalized recipes
+5. Download recipes as PDF or view them in-app
+
+## 🔄 Fallback and Resilience
+
+- If the external AI API fails, FridgeFusion automatically uses the local recipe fallback system from `fallback_recipes.py`.
+- The app is designed to avoid crashes and still deliver recipe suggestions when connectivity or API issues occur.
+
+## 📌 Notes
+
+- Ensure `python-dotenv` is installed to load the `.env` file.
+- Use Streamlit to run the app from the project root.
+- The most up-to-date experience is in `app_upgraded.py`.
+
+## 🤝 Contributing
+
+- Fork the repository
+- Create a feature branch
+- Add your changes
+- Open a pull request
+
+---
+
+## 📞 Contact
+
+For questions or improvements, reach out via email or GitHub if available.
