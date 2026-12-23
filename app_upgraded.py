@@ -15,6 +15,7 @@ Features:
 
 import streamlit as st
 from PIL import Image
+import html
 import io
 import base64
 import os
@@ -173,6 +174,11 @@ def apply_theme():
         }
         
         /* Ingredient tags */
+        .ingredient-tag-wrap {
+            line-height: 2.6;
+            margin: 0.5em 0 1em 0;
+        }
+        
         .ingredient-tag {
             display: inline-block;
             background: linear-gradient(135deg, #D4A574 0%, #C19563 100%);
@@ -315,6 +321,10 @@ def init_session():
         "waste_reduction_score": 0,
         "total_recipes": 0,
         "detection_confidence": 0.0,
+        "detection_message": "",
+        "detection_ok": False,
+        "detection_error": None,
+        "item_details": [],
         "api_status": "checking",
     }
     
@@ -328,31 +338,40 @@ init_session()
 # UTILITY FUNCTIONS
 # ============================================================================
 
-def image_to_base64(image):
-    """Convert PIL image to base64"""
+MAX_IMAGE_SIDE = 1024  # keeps the vision request small and fast
+
+
+def image_to_base64(image, max_side=MAX_IMAGE_SIDE):
+    """Convert PIL image to base64, downscaled to a sensible size for vision"""
     try:
+        working = image
+        if working.mode != 'RGB':
+            rgba = working.convert('RGBA')
+            rgb_image = Image.new('RGB', rgba.size, (255, 255, 255))
+            rgb_image.paste(rgba, mask=rgba.split()[3])
+            working = rgb_image
+        if max(working.size) > max_side:
+            working = working.copy()
+            working.thumbnail((max_side, max_side), Image.LANCZOS)
+
         buffered = io.BytesIO()
-        if image.mode == 'RGBA':
-            rgb_image = Image.new('RGB', image.size, (255, 255, 255))
-            rgb_image.paste(image, mask=image.split()[3])
-            rgb_image.save(buffered, format="JPEG")
-        else:
-            image.save(buffered, format="JPEG")
+        working.save(buffered, format="JPEG", quality=85, optimize=True)
         return base64.b64encode(buffered.getvalue()).decode('utf-8')
     except Exception as e:
         logger.error(f"Error converting image: {str(e)}")
         return None
 
 def display_ingredients_as_tags(ingredients):
-    """Display ingredients as styled tags"""
+    """Display ingredients as styled tags, wrapping naturally at any count"""
     if not ingredients:
         st.info("No ingredients to display")
         return
     
-    cols = st.columns(len(ingredients))
-    for i, ingredient in enumerate(ingredients[:len(cols)]):
-        with cols[i]:
-            st.markdown(f"<span class='ingredient-tag'>{ingredient}</span>", unsafe_allow_html=True)
+    tags = "".join(
+        f"<span class='ingredient-tag'>{html.escape(str(ingredient))}</span>"
+        for ingredient in ingredients
+    )
+    st.markdown(f"<div class='ingredient-tag-wrap'>{tags}</div>", unsafe_allow_html=True)
 
 def safe_api_call(func, fallback_value=None):
     """Safely call API with error handling"""
@@ -442,28 +461,54 @@ def page_analyze_fridge():
             image = Image.open(uploaded_file)
             st.image(image, caption="Uploaded image", use_container_width=True)
             
+            if get_groq_client() is None:
+                st.info(
+                    "Automatic detection needs a Groq API key. Add GROQ_API_KEY to your .env file, "
+                    "or use Method 2 to type your ingredients."
+                )
+            
             if st.button("🤖 Detect Ingredients", use_container_width=True, key="detect_btn"):
-                with st.spinner("🔍 Analyzing image..."):
+                with st.spinner("🔍 Looking at your photo..."):
                     client = get_groq_client()
                     base64_img = image_to_base64(image)
                     
                     if not base64_img:
-                        st.error("❌ Failed to process image. Please try again.")
+                        detection = {
+                            "items": [],
+                            "item_details": [],
+                            "confidence": 0.0,
+                            "valid": False,
+                            "message": "That image could not be processed. Try another photo, or enter ingredients manually.",
+                            "error": "image_encoding",
+                        }
                     else:
                         detection = detect_ingredients_from_image(client, base64_img)
-                        
-                        st.session_state.detected_ingredients = detection.get("items", [])
-                        st.session_state.detection_confidence = detection.get("confidence", 0.0)
-                        
-                        # Display message
-                        if detection.get("valid"):
-                            st.success(detection.get("message"))
-                        else:
-                            st.warning(detection.get("message"))
-                        
-                        if st.session_state.detected_ingredients:
-                            st.session_state.page = "Edit Ingredients"
-                            st.rerun()
+                    
+                    st.session_state.detected_ingredients = detection.get("items", [])
+                    st.session_state.detection_confidence = detection.get("confidence", 0.0)
+                    st.session_state.detection_message = detection.get("message", "")
+                    st.session_state.detection_ok = bool(detection.get("valid"))
+                    st.session_state.detection_error = detection.get("error")
+                    st.session_state.item_details = detection.get("item_details", [])
+                    st.session_state.detection_file = uploaded_file.name
+                
+                if st.session_state.detection_ok and st.session_state.detected_ingredients:
+                    st.session_state.page = "Edit Ingredients"
+                    st.rerun()
+            
+            # The outcome of the last attempt stays visible, including when it failed
+            if (
+                st.session_state.detection_message
+                and st.session_state.get("detection_file") == uploaded_file.name
+            ):
+                if st.session_state.detection_ok:
+                    st.success(st.session_state.detection_message)
+                else:
+                    st.error(st.session_state.detection_message)
+                    st.caption(
+                        "Nothing was added. Use **Method 2: Manual Input** to type what you have, "
+                        "or try a clearer photo."
+                    )
     
     with col2:
         st.markdown("### Method 2: Manual Input")
@@ -487,8 +532,18 @@ def page_edit_ingredients():
     # Show detected ingredients if any
     if st.session_state.detected_ingredients:
         st.markdown(f"### Detected ({len(st.session_state.detected_ingredients)} items)")
+        if st.session_state.detection_message:
+            st.success(st.session_state.detection_message)
         st.markdown(f"Confidence: {st.session_state.detection_confidence*100:.1f}%")
         display_ingredients_as_tags(st.session_state.detected_ingredients)
+        
+        item_details = st.session_state.get("item_details") or []
+        if item_details:
+            with st.expander("What the photo showed, item by item"):
+                for detail in item_details:
+                    percent = float(detail.get("confidence", 0.0)) * 100
+                    st.markdown(f"- **{detail.get('name', '?')}** - {percent:.0f}% confidence")
+                st.caption("These are the model's own estimates. Edit the list below if anything looks wrong.")
     
     # Manual input section
     st.markdown("### Add or Edit Ingredients")

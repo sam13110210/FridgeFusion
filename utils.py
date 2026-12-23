@@ -1,9 +1,32 @@
 # Utility functions for ingredient detection, API calls, and edge case handling
+import json
 import logging
-from datetime import datetime, timedelta
-from groq import Groq
 import os
+import re
+from datetime import datetime, timedelta
+
+from groq import Groq
+
 from fallback_recipes import get_fallback_recipe
+
+# Groq error classes (names differ slightly across SDK versions, so guard them)
+try:
+    from groq import (
+        APIConnectionError,
+        APIStatusError,
+        APITimeoutError,
+        AuthenticationError,
+        BadRequestError,
+        PermissionDeniedError,
+        RateLimitError,
+    )
+except ImportError:  # pragma: no cover - very old SDK
+    class _GroqErrorAlias(Exception):
+        pass
+
+    APIConnectionError = APIStatusError = APITimeoutError = _GroqErrorAlias
+    AuthenticationError = BadRequestError = PermissionDeniedError = _GroqErrorAlias
+    RateLimitError = _GroqErrorAlias
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -23,92 +46,348 @@ def get_groq_client():
         return None
 
 # Ingredient Detection & Processing
+# Groq's vision-capable model. A text-only model cannot see the photo, so the
+# image goes in as an "image_url" content part carrying a base64 data URL.
+VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
+VISION_TIMEOUT_SECONDS = 30
+MAX_DETECTED_ITEMS = 20
+MAX_PARSED_ITEMS = 60
+ITEM_KEYS = ("items", "ingredients", "food_items", "detected_items")
+
+DETECTION_PROMPT = """You are helping someone cook with what is already in their kitchen.
+
+Look at the photo and list the food ingredients you can actually see.
+
+Reply with JSON only, in exactly this shape:
+{"items": [{"name": "Tomato", "confidence": 0.92}, {"name": "Milk", "confidence": 0.71}]}
+
+Rules:
+- List at most 12 items, the clearest ones first.
+- "name": a short, specific ingredient name in English (for example "Tomato", "Soy sauce", "Spring onion"). Never a category such as "Vegetables".
+- "confidence": a number from 0 to 1 for how sure you are that this item is visible in the photo.
+- Only include something you can actually see. If it is hidden inside a closed container, or you would be guessing from a label, leave it out.
+- Never list several varieties of the same product. One entry per thing you can see, not every type it could be.
+- Ignore packaging, jars, shelves, hands, labels, and anything that is not food.
+- If you cannot see any food, reply {"items": []}.
+- No explanation, no markdown, JSON only."""
+
+
+def _detection_failure(error_kind, message, detail=None):
+    """Uniform failure shape so the UI always has something clear to show."""
+    logger.warning(f"Ingredient detection failed ({error_kind}): {detail or message}")
+    return {
+        "items": [],
+        "item_details": [],
+        "confidence": 0.0,
+        "valid": False,
+        "message": message,
+        "error": error_kind,
+        "detail": (str(detail)[:300] if detail else None),
+        "source": "groq_vision",
+        "model": VISION_MODEL,
+    }
+
+
+def _as_data_url(base64_image):
+    """Accept either bare base64 or an existing data URL."""
+    value = (base64_image or "").strip()
+    if not value:
+        return ""
+    if value.startswith("data:"):
+        return value
+    return "data:image/jpeg;base64," + value
+
+
+def build_vision_messages(base64_image):
+    """Build the multimodal message Groq expects: a text part plus an image part."""
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": DETECTION_PROMPT},
+                {"type": "image_url", "image_url": {"url": _as_data_url(base64_image)}},
+            ],
+        }
+    ]
+
+
+def _clean_item_name(value):
+    """Trim list markers, quotes and stray whitespace from a detected name."""
+    if value is None:
+        return ""
+    name = str(value).strip()
+    name = re.sub(r"^[\s\-\*\u2022\u00b7\d\)\.]+", "", name)
+    name = name.strip().strip("\"'`").strip()
+    name = re.sub(r"\s+", " ", name)
+    name = name.rstrip(".,;:")
+    if len(name) < 2:
+        return ""
+    if len(name) > 60:
+        name = name[:60].rstrip()
+    return name[:1].upper() + name[1:]
+
+
+def _coerce_confidence(value):
+    """Turn 0.9, "0.9", "90%" or a missing value into a 0-1 float."""
+    if value is None or value == "":
+        return 0.6
+    try:
+        if isinstance(value, str):
+            text = value.strip().replace("%", "")
+            number = float(text)
+            if "%" in value:
+                number = number / 100.0
+        else:
+            number = float(value)
+    except (TypeError, ValueError):
+        return 0.6
+    if number > 1.0 and number <= 100.0:
+        number = number / 100.0
+    return max(0.0, min(1.0, number))
+
+
+def parse_detection_response(content):
+    """
+    Pull the item list out of a model reply, defensively.
+
+    Handles plain JSON, JSON inside markdown fences, JSON with chatter around it,
+    a bare list, and items given as plain strings. Returns [] when nothing usable
+    is found, so callers can tell "unparsable" from "parsed, no items".
+    """
+    if not content or not str(content).strip():
+        return None
+
+    text = str(content).strip()
+    decoder = json.JSONDecoder()
+    payload = None
+
+    # Scan for the first chunk that decodes to something shaped like a detection
+    # reply. A nested object inside a truncated reply is not accepted, so a cut-off
+    # response is reported as unreadable instead of "no food found".
+    for index, char in enumerate(text):
+        if char not in "{[":
+            continue
+        try:
+            candidate, _ = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, list):
+            payload = candidate
+            break
+        if isinstance(candidate, dict) and any(
+            key in candidate for key in ITEM_KEYS
+        ):
+            payload = candidate
+            break
+
+    if payload is None:
+        return None
+
+    if isinstance(payload, dict):
+        raw = (
+            payload.get("items")
+            or payload.get("ingredients")
+            or payload.get("food_items")
+            or payload.get("detected_items")
+            or []
+        )
+    elif isinstance(payload, list):
+        raw = payload
+    else:
+        return None
+
+    if raw is None:
+        raw = []
+    if isinstance(raw, dict):
+        raw = list(raw.values())
+    if not isinstance(raw, list):
+        return None
+
+    items = []
+    seen = set()
+    for entry in raw:
+        if isinstance(entry, dict):
+            name = (
+                entry.get("name")
+                or entry.get("item")
+                or entry.get("ingredient")
+                or entry.get("label")
+                or ""
+            )
+            confidence = entry.get("confidence")
+            if confidence is None:
+                confidence = entry.get("score")
+            if confidence is None:
+                confidence = entry.get("probability")
+        else:
+            name, confidence = entry, None
+
+        cleaned = _clean_item_name(name)
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({"name": cleaned, "confidence": _coerce_confidence(confidence)})
+        if len(items) >= MAX_PARSED_ITEMS:
+            break
+
+    return items
+
+
+def _detection_failure_from_exception(exc):
+    """Map a Groq/network error onto a clear, user-facing message."""
+    detail = f"{type(exc).__name__}: {exc}"
+
+    if isinstance(exc, APITimeoutError):
+        return _detection_failure(
+            "timeout",
+            f"Detection timed out after {VISION_TIMEOUT_SECONDS} seconds. Groq may be slow right now - try again, or enter ingredients manually.",
+            detail,
+        )
+    if isinstance(exc, (AuthenticationError, PermissionDeniedError)):
+        return _detection_failure(
+            "auth",
+            "Groq rejected the API key, so the photo could not be analysed. Check GROQ_API_KEY in your .env file, or enter ingredients manually.",
+            detail,
+        )
+    if isinstance(exc, RateLimitError):
+        return _detection_failure(
+            "rate_limit",
+            "Groq's free-tier limit is reached right now. Wait a minute and try again, or enter ingredients manually.",
+            detail,
+        )
+    if isinstance(exc, APIConnectionError):
+        return _detection_failure(
+            "connection",
+            "Could not reach Groq to analyse the photo. Check your internet connection, or enter ingredients manually.",
+            detail,
+        )
+    if isinstance(exc, BadRequestError):
+        status = getattr(exc, "status_code", None)
+        if status == 413:
+            return _detection_failure(
+                "image_too_large",
+                "That photo is too large for Groq to accept. Try a smaller photo, or enter ingredients manually.",
+                detail,
+            )
+        return _detection_failure(
+            "bad_request",
+            "Groq could not process this photo. Try a different image, or enter ingredients manually.",
+            detail,
+        )
+    if isinstance(exc, APIStatusError):
+        status = getattr(exc, "status_code", None)
+        if status and status >= 500:
+            return _detection_failure(
+                "server_error",
+                "Groq had a server problem while analysing the photo. Try again in a moment, or enter ingredients manually.",
+                detail,
+            )
+        return _detection_failure(
+            "api_error",
+            f"Groq returned an error (status {status}). Try again, or enter ingredients manually.",
+            detail,
+        )
+    return _detection_failure(
+        "unexpected",
+        "Something went wrong while analysing the photo. Try again, or enter ingredients manually.",
+        detail,
+    )
+
+
 def detect_ingredients_from_image(client, base64_image, confidence_threshold=0.5):
     """
-    Detect ingredients from image using Groq API with fallback
-    
+    Detect ingredients from a photo with Groq's vision model.
+
     Args:
-        client: Groq client
-        base64_image: Base64 encoded image
-        confidence_threshold: Minimum confidence for detection
-    
+        client: Groq client (None when no API key is configured)
+        base64_image: Base64 encoded image (bare, or already a data URL)
+        confidence_threshold: Minimum per-item confidence to keep
+
     Returns:
-        {"items": [...], "confidence": 0.8, "valid": True/False}
+        {"items": [names], "item_details": [{"name","confidence"}],
+         "confidence": 0.0-1.0, "valid": True/False, "message": str, ...}
     """
     if not client:
-        logger.warning("Groq client unavailable, returning empty detection")
-        return {"items": [], "confidence": 0.0, "valid": False, "message": "API unavailable"}
-    
-    try:
-        logger.info("Attempting to detect ingredients from image...")
-        response = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[
-                {
-                    "role": "user",
-                    "content": """Analyze this fridge image and list ONLY the food items you can clearly see.
-                    
-                    Rules:
-                    - List ONE item per line
-                    - Be specific (e.g., 'Tomato' not 'Vegetable')
-                    - Only include items you're confident about
-                    - If image is unclear or has no food, say "NO_ITEMS_FOUND"
-                    
-                    Format: item1\nitem2\nitem3
-                    
-                    Here's the image: data:image/jpeg;base64,"""+ base64_image
-                }
-            ],
-            max_tokens=200,
-            temperature=0.3
+        return _detection_failure(
+            "no_client",
+            "Automatic detection is off because no Groq API key is set. Add GROQ_API_KEY to your .env file, or enter your ingredients manually.",
         )
-        
-        content = response.choices[0].message.content.strip()
-        
-        # Check for no items detected
-        if "NO_ITEMS_FOUND" in content or not content or len(content) < 3:
-            logger.warning("No clear ingredients detected in image")
-            return {
-                "items": [],
-                "confidence": 0.2,
-                "valid": False,
-                "message": "Image unclear or no food items detected. Please upload a clearer image or enter ingredients manually."
-            }
-        
-        items = [item.strip() for item in content.split('\n') if item.strip()]
-        
-        # Filter out empty strings and duplicates
-        items = list(set([item for item in items if len(item) > 2]))
-        
-        if not items:
-            return {
-                "items": [],
-                "confidence": 0.1,
-                "valid": False,
-                "message": "Could not identify any ingredients. Please try again or enter manually."
-            }
-        
-        # Calculate confidence based on number of items detected
-        confidence = min(len(items) / 5, 1.0) * 0.95  # Max 95% confidence
-        valid = len(items) > 0
-        
-        logger.info(f"Detected {len(items)} items with confidence {confidence:.2f}")
-        
-        return {
-            "items": items,
-            "confidence": confidence,
-            "valid": valid,
-            "message": f"✅ Detected {len(items)} ingredients"
-        }
-    
-    except Exception as e:
-        logger.error(f"Error detecting ingredients: {str(e)}")
-        return {
-            "items": [],
-            "confidence": 0.0,
-            "valid": False,
-            "message": f"Detection failed: {str(e)}"
-        }
+
+    if not base64_image or len(str(base64_image).strip()) < 100:
+        return _detection_failure(
+            "bad_image",
+            "That image could not be read. Try a different photo, or enter ingredients manually.",
+        )
+
+    try:
+        logger.info(f"Detecting ingredients with {VISION_MODEL}...")
+        response = client.chat.completions.create(
+            model=VISION_MODEL,
+            messages=build_vision_messages(base64_image),
+            temperature=0.1,
+            max_completion_tokens=1024,
+            response_format={"type": "json_object"},
+            timeout=VISION_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        return _detection_failure_from_exception(exc)
+
+    try:
+        content = response.choices[0].message.content
+    except (AttributeError, IndexError, KeyError) as exc:
+        return _detection_failure(
+            "empty_reply",
+            "Groq sent back an empty reply. Try again, or enter ingredients manually.",
+            exc,
+        )
+
+    if not content or not str(content).strip():
+        return _detection_failure(
+            "empty_reply",
+            "Groq sent back an empty reply. Try again, or enter ingredients manually.",
+        )
+
+    parsed = parse_detection_response(content)
+    if parsed is None:
+        logger.warning(f"Unparsable detection reply: {str(content)[:300]}")
+        return _detection_failure(
+            "unparsable",
+            "The model's reply could not be read as a list of ingredients. Try again, or enter ingredients manually.",
+            str(content)[:300],
+        )
+
+    if not parsed:
+        return _detection_failure(
+            "no_items",
+            "No food items were recognised in that photo. Try a clearer, brighter photo, or enter ingredients manually.",
+        )
+
+    kept = [item for item in parsed if item["confidence"] >= confidence_threshold]
+    kept.sort(key=lambda item: item["confidence"], reverse=True)
+    kept = kept[:MAX_DETECTED_ITEMS]
+    if not kept:
+        return _detection_failure(
+            "low_confidence",
+            "The model was not confident about anything in that photo. Try a clearer photo, or enter ingredients manually.",
+            [item["name"] for item in parsed],
+        )
+
+    confidence = sum(item["confidence"] for item in kept) / len(kept)
+    items = [item["name"] for item in kept]
+
+    logger.info(f"Detected {len(items)} items (mean confidence {confidence:.2f})")
+    return {
+        "items": items,
+        "item_details": kept,
+        "confidence": round(confidence, 2),
+        "valid": True,
+        "message": f"✅ Detected {len(items)} ingredient{'s' if len(items) != 1 else ''} from the photo",
+        "source": "groq_vision",
+        "model": VISION_MODEL,
+    }
 
 # Freshness & Expiry Detection
 FRESHNESS_ESTIMATES = {
