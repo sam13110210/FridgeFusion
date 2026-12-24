@@ -687,10 +687,28 @@ def page_generate_recipes():
             confidence_color = "🟢" if confidence > 0.8 else "🟡" if confidence > 0.6 else "🔴"
             st.markdown(f"{confidence_color} Confidence: {confidence*100:.0f}%")
             
-            # Show source
+            # Show source, and the real reason when the online call failed
             source = recipe.get("source", "unknown")
             if source == "offline_database":
-                st.info("⚠️ Using offline recipe database (API unavailable)")
+                api_error = recipe.get("api_error") or {}
+                reason = recipe.get("api_error_message") or "The online recipe service could not be used."
+                st.warning(f"⚠️ Groq could not write this recipe, so it comes from the offline recipe database.\n\n**Reason:** {reason}")
+                with st.expander("What exactly went wrong"):
+                    st.write(f"**Error type:** `{api_error.get('kind', 'unknown')}`")
+                    if api_error.get("model"):
+                        st.write(f"**Model:** `{api_error['model']}`")
+                    if api_error.get("status"):
+                        st.write(f"**HTTP status:** {api_error['status']}")
+                    if api_error.get("detail"):
+                        st.code(api_error["detail"])
+                    attempted = []
+                    for failure in recipe.get("api_errors") or []:
+                        if failure.get("model") and failure["model"] not in attempted:
+                            attempted.append(failure["model"])
+                    if attempted:
+                        st.write("**Models tried:** " + ", ".join(f"`{name}`" for name in attempted))
+            elif source == "groq_api" and recipe.get("model"):
+                st.caption(f"Written by {recipe['model']}")
             
             # Display recipe
             recipe_content = recipe.get("recipe", {})

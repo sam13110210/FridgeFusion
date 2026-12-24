@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timedelta
 
 from groq import Groq
@@ -428,75 +429,281 @@ def calculate_waste_reduction(recipes_generated, ingredients_used):
     return int(usage_percentage / (recipes_multiplier + 1))
 
 # Recipe Generation with Fallback
+#
+# Groq retired llama-3.3-70b-versatile on 2026-08-16, so the old hardcoded model id
+# came back as a 404 model_not_found on every call. The old code caught that, threw it
+# away, and told the user "API unavailable". Now the models are configurable, the real
+# error is classified and reported, and the offline database stays the last resort.
+DEFAULT_TEXT_MODELS = ("qwen/qwen3.8-27b", "openai/gpt-oss-120b")
+TEXT_MODEL_CANDIDATES = tuple(
+    name.strip()
+    for name in os.getenv("GROQ_TEXT_MODEL", ",".join(DEFAULT_TEXT_MODELS)).split(",")
+    if name.strip()
+)
+RECIPE_MAX_COMPLETION_TOKENS = 900
+RECIPE_TIMEOUT_SECONDS = 30
+RATE_LIMIT_MAX_WAIT_SECONDS = 10
+# gpt-oss models spend their token budget on reasoning first, so ask for less of it
+REASONING_MODEL_PREFIXES = ("openai/gpt-oss",)
+
+
+def build_recipe_prompt(ingredients, health_mode=None, cuisine=None, budget=None):
+    """The instruction sent to Groq, asking for the plain-text recipe layout."""
+    health_instruction = (
+        f"This recipe should be suitable for a {health_mode.replace('_', ' ')} diet."
+        if health_mode else ""
+    )
+    cuisine_instruction = f"Make it {cuisine} cuisine." if cuisine else ""
+    budget_instruction = "Keep the ingredients within a tight budget." if budget else ""
+
+    return f"""Create ONE DETAILED recipe using these ingredients: {', '.join(ingredients[:8])}.
+
+{health_instruction}
+{cuisine_instruction}
+{budget_instruction}
+
+Format EXACTLY like this:
+RECIPE_NAME: [Name]
+PREP_TIME: [time]
+DIFFICULTY: [Easy/Medium/Hard]
+INGREDIENTS: [list with quantities]
+STEPS: [numbered steps]
+TIPS: [one helpful tip]
+
+Be concise and practical."""
+
+
+def _recipe_request_kwargs(model, prompt):
+    """Request body for one model, with the parameter names Groq expects today."""
+    kwargs = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        # Groq deprecated max_tokens in favour of max_completion_tokens
+        "max_completion_tokens": RECIPE_MAX_COMPLETION_TOKENS,
+        "temperature": 0.7,
+        "timeout": RECIPE_TIMEOUT_SECONDS,
+    }
+    if model.startswith(REASONING_MODEL_PREFIXES):
+        kwargs["reasoning_effort"] = "low"
+    return kwargs
+
+
+def _groq_error_text(exc):
+    """Readable text from a Groq exception, including its JSON error body."""
+    text = str(exc)
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            message = error.get("message")
+            if message and str(message) not in text:
+                text = f"{text} ({message})" if text else str(message)
+            extra = [f"{key}={error[key]}" for key in ("type", "code") if error.get(key)]
+            if extra:
+                text = f"{text} [{', '.join(extra)}]"
+    return text
+
+
+def _rate_limit_wait_seconds(exc, default=3.0):
+    """How long Groq asked us to wait, clamped so the page stays responsive."""
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    raw = headers.get("retry-after")
+    wait = default
+    if raw is not None:
+        try:
+            wait = float(str(raw).strip())
+        except (TypeError, ValueError):
+            wait = default
+    return max(1.0, min(wait, RATE_LIMIT_MAX_WAIT_SECONDS))
+
+
+def classify_recipe_error(exc, model=None):
+    """
+    Turn a Groq exception into a plain-language reason plus the technical detail.
+
+    Returns {"kind", "message", "detail", "status", "model"}. "message" is what the
+    user reads, so it says what went wrong and what can be done about it.
+    """
+    status = getattr(exc, "status_code", None)
+    text = _groq_error_text(exc)
+    lowered = text.lower()
+    detail = f"{type(exc).__name__}: {text}"
+
+    def result(kind, message):
+        return {
+            "kind": kind,
+            "message": message,
+            "detail": detail,
+            "status": status,
+            "model": model,
+        }
+
+    if isinstance(exc, APITimeoutError):
+        return result(
+            "timeout",
+            f"Groq did not answer within {RECIPE_TIMEOUT_SECONDS} seconds, so the request timed out.",
+        )
+    if isinstance(exc, APIConnectionError):
+        return result(
+            "connection",
+            "Could not reach Groq at all. The server may have no outbound internet access, or Groq may be down.",
+        )
+    if isinstance(exc, (AuthenticationError, PermissionDeniedError)) or status in (401, 403):
+        return result(
+            "auth",
+            "Groq rejected the API key, so it cannot write recipes. GROQ_API_KEY is wrong, expired, or not allowed to use this model.",
+        )
+    if isinstance(exc, RateLimitError) or status == 429:
+        if any(word in lowered for word in ("quota", "per day", "per-day", "daily", "tpd", "insufficient")):
+            return result(
+                "quota",
+                f"The Groq free-tier allowance for {model} is used up for now. It resets on Groq's own schedule.",
+            )
+        return result(
+            "rate_limit",
+            f"Groq is rate limiting this key on {model} (too many requests per minute). It was retried once after a short wait and was still limited.",
+        )
+    if status == 404 or any(
+        marker in lowered
+        for marker in ("model_not_found", "decommission", "does not exist", "no longer available")
+    ):
+        return result(
+            "model_not_found",
+            f"The model {model} is no longer available on Groq (Groq retired it). Set GROQ_TEXT_MODEL to a current model such as openai/gpt-oss-120b.",
+        )
+    if status is not None and status >= 500:
+        return result(
+            "server_error",
+            f"Groq had a server error (HTTP {status}) while writing the recipe.",
+        )
+    if isinstance(exc, BadRequestError) or status == 400:
+        return result(
+            "bad_request",
+            f"Groq refused the recipe request for {model} (HTTP {status or 'unknown'}). One of the request settings or the model's reply format was not accepted.",
+        )
+    return result(
+        "unexpected",
+        "Something unexpected went wrong while asking Groq for a recipe.",
+    )
+
+
+def _request_recipe_text(client, model, prompt):
+    """One Groq call. Returns the reply text; raises whatever Groq raises."""
+    response = client.chat.completions.create(**_recipe_request_kwargs(model, prompt))
+    return response.choices[0].message.content
+
+
+def _summarise_api_failure(errors):
+    """One sentence for the user that names the real reason."""
+    if not errors:
+        return "No Groq API key is set, so no online recipe could be generated."
+    kinds = {error["kind"] for error in errors}
+    models = []
+    for error in errors:
+        if error.get("model") and error["model"] not in models:
+            models.append(error["model"])
+    if kinds == {"model_not_found"}:
+        return (
+            f"None of the configured Groq models ({', '.join(models)}) exist on this account any more. "
+            "Set GROQ_TEXT_MODEL to a current model, such as openai/gpt-oss-120b."
+        )
+    return errors[-1]["message"]
+
+
+def _offline_recipe_result(ingredients, health_mode, budget, errors):
+    """Offline recipe, annotated with why the online attempt failed."""
+    recipe = get_fallback_recipe(ingredients, health_mode, budget)
+    recipe["api_errors"] = errors
+    recipe["api_error"] = errors[-1] if errors else None
+    recipe["api_error_message"] = _summarise_api_failure(errors)
+    logger.error("Falling back to the offline recipe database: %s", recipe["api_error_message"])
+    return recipe
+
+
 def generate_recipe_with_fallback(client, ingredients, health_mode=None, cuisine=None, budget=None):
     """
-    Generate recipe with automatic fallback if API fails
-    
+    Generate a recipe with Groq, and fall back to the offline database only after
+    the real reason for a failure has been recorded and reported.
+
     Args:
-        client: Groq client
+        client: Groq client (None when no API key is configured)
         ingredients: List of ingredients
         health_mode: 'weight_loss', 'gym_diet', 'diabetic_friendly'
         cuisine: Cuisine preference
         budget: Budget range
-    
+
     Returns:
-        Recipe dictionary
+        Recipe dict. A failed online attempt adds "api_error" (the last failure),
+        "api_errors" (every attempt) and "api_error_message" (plain language,
+        safe to show to the user).
     """
     if not ingredients:
         logger.warning("No ingredients provided")
-        return get_fallback_recipe(health_mode=health_mode, budget=budget)
-    
-    # Try API first
-    try:
-        if not client:
-            raise Exception("Groq client not available")
-        
-        logger.info(f"Generating recipe for: {', '.join(ingredients)}")
-        
-        health_instruction = f"This recipe should be suitable for {health_mode.replace('_', ' ')} diet." if health_mode else ""
-        cuisine_instruction = f"Make it {cuisine} cuisine." if cuisine else ""
-        budget_instruction = f"Keep ingredients within budget." if budget else ""
-        
-        prompt = f"""Create ONE DETAILED recipe using these ingredients: {', '.join(ingredients[:8])}.
-        
-        {health_instruction}
-        {cuisine_instruction}
-        {budget_instruction}
-        
-        Format EXACTLY like this:
-        RECIPE_NAME: [Name]
-        PREP_TIME: [time]
-        DIFFICULTY: [Easy/Medium/Hard]
-        INGREDIENTS: [list with quantities]
-        STEPS: [numbered steps]
-        TIPS: [one helpful tip]
-        
-        Be concise and practical."""
-        
-        response = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=500,
-            temperature=0.7
+        recipe = get_fallback_recipe(health_mode=health_mode, budget=budget)
+        recipe["api_errors"] = []
+        recipe["api_error"] = None
+        recipe["api_error_message"] = "No ingredients were given, so an offline recipe was used."
+        return recipe
+
+    if not client:
+        return _offline_recipe_result(
+            ingredients,
+            health_mode,
+            budget,
+            [{
+                "kind": "no_client",
+                "message": "No Groq API key is set (GROQ_API_KEY), so online recipes are switched off.",
+                "detail": "get_groq_client() returned None",
+                "status": None,
+                "model": None,
+            }],
         )
-        
-        recipe_text = response.choices[0].message.content
-        
-        if not recipe_text or len(recipe_text) < 50:
-            logger.warning("API returned empty or invalid recipe")
-            return get_fallback_recipe(ingredients, health_mode, budget)
-        
-        logger.info("Recipe generated successfully via API")
-        return {
-            "recipe": recipe_text,
-            "source": "groq_api",
-            "confidence": 0.95,
-            "ingredients_used": ingredients[:8]
-        }
-    
-    except Exception as e:
-        logger.warning(f"API recipe generation failed: {str(e)}. Using fallback...")
-        return get_fallback_recipe(ingredients, health_mode, budget)
+
+    logger.info(f"Generating recipe for: {', '.join(ingredients)}")
+    prompt = build_recipe_prompt(ingredients, health_mode=health_mode, cuisine=cuisine, budget=budget)
+    errors = []
+
+    for model in TEXT_MODEL_CANDIDATES:
+        for attempt in (1, 2):
+            try:
+                recipe_text = _request_recipe_text(client, model, prompt)
+            except Exception as exc:
+                failure = classify_recipe_error(exc, model)
+                errors.append(failure)
+                logger.error(
+                    "Recipe generation failed on %s (attempt %d, %s): %s",
+                    model, attempt, failure["kind"], failure["detail"],
+                )
+                if failure["kind"] == "rate_limit" and attempt == 1:
+                    wait = _rate_limit_wait_seconds(exc)
+                    logger.warning("Rate limited by Groq on %s, retrying once in %.1fs", model, wait)
+                    time.sleep(wait)
+                    continue
+                break
+            if recipe_text and len(str(recipe_text).strip()) >= 40:
+                logger.info("Recipe generated successfully with %s", model)
+                return {
+                    "recipe": str(recipe_text).strip(),
+                    "source": "groq_api",
+                    "confidence": 0.95,
+                    "ingredients_used": ingredients[:8],
+                    "model": model,
+                    "api_error": None,
+                    "api_errors": errors,
+                    "api_error_message": None,
+                }
+            failure = {
+                "kind": "empty_reply",
+                "message": f"Groq's {model} model sent back an empty or cut-off recipe.",
+                "detail": f"reply length {len(str(recipe_text or '').strip())}",
+                "status": None,
+                "model": model,
+            }
+            errors.append(failure)
+            logger.error("Empty recipe reply from %s: %s", model, failure["detail"])
+            break
+
+    return _offline_recipe_result(ingredients, health_mode, budget, errors)
 
 # Edge Case Validators
 def validate_ingredients_list(ingredients):

@@ -275,6 +275,27 @@ Get your key from: https://console.groq.com/
 
 ---
 
+## 🔧 Recipe model and API errors
+
+Groq retired `llama-3.3-70b-versatile` on 16 August 2026. Requests to that model id
+now return `404 model_not_found`, which is why recipe generation used to drop to the
+offline database with a vague "API unavailable" note.
+
+- The recipe model is configurable: set `GROQ_TEXT_MODEL` to a comma-separated list
+  (default `qwen/qwen3.8-27b,openai/gpt-oss-120b`). Each model is tried in order, so a
+  retired model id falls through to a working one.
+- Requests use `max_completion_tokens`; `max_tokens` is deprecated on Groq.
+  `gpt-oss` models are asked for `reasoning_effort="low"` so they spend their budget
+  on the recipe instead of on reasoning.
+- A rate limit (HTTP 429) is retried once after the wait Groq asks for, then reported.
+- Every failure is classified (bad key, retired model, rate limit, daily quota, timeout,
+  connection, server error, empty reply) and logged, and the app shows that reason above
+  the offline recipe instead of hiding it. The offline database is still the last resort.
+
+Tests: `python3 -m unittest tests.test_recipe_errors -v`
+
+---
+
 ## 📝 License
 
 Open source - MIT License
