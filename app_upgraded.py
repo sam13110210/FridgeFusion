@@ -39,6 +39,8 @@ from utils import (
     get_health_score,
     calculate_waste_reduction
 )
+import nutrition
+from barcode import ingredient_label, lookup_barcode
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -334,6 +336,11 @@ def init_session():
         # The request the shown recipes were generated for, so a rerun does not
         # call the API again for a request that has not changed.
         "recipe_request_signature": None,
+        # The last barcode lookup, kept so a rerun does not call the API again
+        "barcode_result": None,
+        "barcode_flash": None,
+        # An ingredient waiting to be added before the text area is drawn
+        "pending_ingredient_add": None,
     }
     
     for key, value in defaults.items():
@@ -378,6 +385,61 @@ def display_ingredients_as_tags(ingredients):
     # Every name is escaped in ingredient_tags_html before it reaches the HTML
     tags = ingredient_tags_html(ingredients)
     st.markdown(f"<div class='ingredient-tag-wrap'>{tags}</div>", unsafe_allow_html=True)
+
+NUTRITION_FIELDS = (
+    ("Calories", "kcal", "kcal"),
+    ("Protein", "protein", "g"),
+    ("Carbs", "carbs", "g"),
+    ("Fat", "fat", "g"),
+    ("Fibre", "fibre", "g"),
+)
+
+
+def render_nutrition_block(recipe):
+    """Show the recipe's estimated nutrition, and how it was worked out."""
+    st.markdown("#### 🥗 Nutrition estimate")
+    try:
+        estimate = nutrition.estimate_recipe(recipe)
+    except Exception as exc:  # a broken estimate must never hide the recipe
+        logger.error("Nutrition estimate failed: %s", exc)
+        st.caption("The nutrition estimate could not be worked out for this recipe.")
+        return
+
+    if not estimate.get("ok"):
+        st.caption(estimate.get("note") or "No nutrition estimate is available for this recipe.")
+        return
+
+    per_serving = estimate["per_serving"]
+    columns = st.columns(len(NUTRITION_FIELDS))
+    for column, (label, key, unit) in zip(columns, NUTRITION_FIELDS):
+        value = per_serving.get(key)
+        if value is None:
+            continue
+        shown = f"{value} kcal" if unit == "kcal" else f"{value} g"
+        column.metric(f"{label} / serving", shown)
+
+    total = estimate["total"]
+    st.caption(
+        f"Whole recipe: about {total['kcal']} kcal, {total['protein']} g protein, "
+        f"{total['carbs']} g carbs, {total['fat']} g fat, {total['fibre']} g fibre, "
+        f"split into {estimate['servings']} servings."
+    )
+    st.caption("This is an estimate from a local nutrition table, not a lab measurement or medical advice.")
+
+    with st.expander("How this estimate was worked out"):
+        st.write(estimate["note"])
+        if estimate["matched"]:
+            st.markdown("**Counted:**")
+            for item in estimate["matched"]:
+                amount = f"{item['grams']} g"
+                if not item.get("amount_given"):
+                    amount += " (typical portion)"
+                st.markdown(f"- {item['line']} → {item['ingredient']}, {amount}, about {item['kcal']} kcal")
+        if estimate["unmatched"]:
+            st.markdown(
+                "**Not counted, not in the local table:** " + ", ".join(estimate["unmatched"])
+            )
+
 
 def safe_api_call(func, fallback_value=None):
     """Safely call API with error handling"""
@@ -530,6 +592,21 @@ def page_analyze_fridge():
 
 def page_edit_ingredients():
     st.markdown("<h2>✏️ Review & Edit Ingredients</h2>", unsafe_allow_html=True)
+
+    # A barcode lookup can add an ingredient, but the text box is a widget and
+    # cannot be changed once it is drawn. So the add is queued on the previous
+    # run and applied here, before the box exists.
+    pending = st.session_state.pop("pending_ingredient_add", None)
+    if pending:
+        current = st.session_state.get("ingredients_text")
+        if current is None:
+            current = "\n".join(
+                st.session_state.edited_ingredients or st.session_state.detected_ingredients or []
+            )
+        lines = [line.strip() for line in str(current).split("\n") if line.strip()]
+        if pending.strip().lower() not in [line.lower() for line in lines]:
+            lines.append(pending.strip())
+        st.session_state.ingredients_text = "\n".join(lines)
     
     # Show detected ingredients if any
     if st.session_state.detected_ingredients:
@@ -562,6 +639,59 @@ def page_edit_ingredients():
         key="ingredients_text",
     )
     
+    # Packaged items: a barcode typed or pasted is looked up in Open Food Facts
+    with st.expander("📦 Add a packaged item by barcode", expanded=False):
+        flash = st.session_state.pop("barcode_flash", None)
+        if flash:
+            st.success(flash)
+        barcode_col, button_col = st.columns([3, 1])
+        with barcode_col:
+            barcode_text = st.text_input(
+                "Barcode (the digits under the bars)",
+                key="barcode_input",
+                placeholder="e.g. 8901262010016",
+            )
+        with button_col:
+            st.write("")
+            look_up = st.button("Look up", use_container_width=True, key="barcode_lookup_btn")
+
+        if look_up:
+            with st.spinner("Checking Open Food Facts..."):
+                st.session_state.barcode_result = lookup_barcode(barcode_text)
+
+        barcode_result = st.session_state.get("barcode_result")
+        if barcode_result:
+            if not barcode_result.get("ok"):
+                st.warning(barcode_result.get("message") or "That barcode could not be looked up.")
+            else:
+                st.success(barcode_result.get("message") or "Product found.")
+                heading = barcode_result.get("name") or ""
+                if barcode_result.get("brand"):
+                    heading += f" · {barcode_result['brand']}"
+                if barcode_result.get("quantity"):
+                    heading += f" · {barcode_result['quantity']}"
+                st.markdown(f"**{heading}**")
+                per_100g = barcode_result.get("per_100g")
+                if per_100g:
+                    parts = [
+                        f"{per_100g['kcal']} kcal" if per_100g.get("kcal") is not None else None,
+                        f"protein {per_100g['protein']} g" if per_100g.get("protein") is not None else None,
+                        f"carbs {per_100g['carbs']} g" if per_100g.get("carbs") is not None else None,
+                        f"fat {per_100g['fat']} g" if per_100g.get("fat") is not None else None,
+                        f"fibre {per_100g['fibre']} g" if per_100g.get("fibre") is not None else None,
+                    ]
+                    st.markdown("Per 100 g: " + " · ".join(part for part in parts if part))
+                st.caption(
+                    "Data from Open Food Facts, a free open database filled in by contributors."
+                    + (" Saved from an earlier lookup, so it did not use the network again."
+                       if barcode_result.get("cached") else "")
+                )
+                if st.button(f"➕ Add {barcode_result.get('name')} to my ingredients", key="barcode_add_btn"):
+                    st.session_state.pending_ingredient_add = ingredient_label(barcode_result)
+                    st.session_state.barcode_flash = f"Added {barcode_result.get('name')} to your ingredient list."
+                    st.session_state.barcode_result = None
+                    st.rerun()
+
     # Process ingredients
     edited_list = [item.strip() for item in manual_input.split('\n') if item.strip()]
     st.session_state.edited_ingredients = edited_list
@@ -746,6 +876,9 @@ def page_generate_recipes():
                     st.info(recipe_content["note"])
             else:
                 st.markdown(recipe_content)
+
+            st.divider()
+            render_nutrition_block(recipe)
     
     # Stats update
     st.session_state.waste_reduction_score = calculate_waste_reduction(
