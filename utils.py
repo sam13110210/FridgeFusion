@@ -4,10 +4,11 @@ import logging
 import os
 import re
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from groq import Groq
 
+from app_logic import normalise_choice
 from fallback_recipes import get_fallback_recipe
 
 # Groq error classes (names differ slightly across SDK versions, so guard them)
@@ -403,20 +404,74 @@ FRESHNESS_ESTIMATES = {
     "fish": {"fresh": 1, "use_soon": 0, "expiring": 0},
 }
 
-def estimate_freshness(ingredient):
-    """
-    Estimate freshness status of ingredient
-    Returns: 'Fresh' / 'Use Soon' / 'Expiring'
-    """
-    ingredient_lower = ingredient.lower()
-    
-    # Try to find matching category
+UNKNOWN_FRESHNESS = "⚪ Unknown - no purchase or expiry date"
+DEFAULT_SHELF_LIFE = {"fresh": 3, "use_soon": 1}
+
+
+def freshness_category(ingredient):
+    """The shelf-life entry that fits this ingredient, or None."""
+    text = str(ingredient or "").lower()
     for item_type, days in FRESHNESS_ESTIMATES.items():
-        if item_type in ingredient_lower:
-            # For demo: assume added today
-            return "🟢 Fresh" if True else "🟡 Use Soon"
-    
-    return "🟢 Fresh (Unknown type)"
+        if item_type in text or item_type.rstrip("s") in text:
+            return days
+    return None
+
+
+def _as_date(value):
+    """Accept a date, a datetime or an ISO date string; anything else is None."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _days(count, word="day"):
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+
+
+def estimate_freshness(ingredient, purchase_date=None, expiry_date=None, today=None):
+    """
+    Freshness status of one ingredient, from dates that actually exist.
+
+    Returns a status line when an expiry or purchase date is known, and an
+    honest unknown state when neither is: with no data there is nothing to
+    base "Fresh" on, so the app does not claim it.
+    """
+    today = _as_date(today) or date.today()
+    expiry = _as_date(expiry_date)
+    purchased = _as_date(purchase_date)
+    shelf_life = freshness_category(ingredient) or DEFAULT_SHELF_LIFE
+    use_soon_within = shelf_life.get("use_soon", 1)
+
+    if expiry:
+        days_left = (expiry - today).days
+        if days_left < 0:
+            return f"🔴 Expired ({_days(abs(days_left))} past the date on it)"
+        if days_left == 0:
+            return "🟡 Use today (the date on it is today)"
+        if days_left <= use_soon_within:
+            return f"🟡 Use Soon ({_days(days_left)} left)"
+        return f"🟢 Fresh ({_days(days_left)} left)"
+
+    if purchased:
+        days_kept = (today - purchased).days
+        days_left = shelf_life.get("fresh", 3) - days_kept
+        if days_left <= 0:
+            return (
+                f"🔴 Past its usual shelf life (about {_days(shelf_life.get('fresh', 3))}, "
+                f"bought {_days(days_kept)} ago)"
+            )
+        if days_left <= use_soon_within:
+            return f"🟡 Use Soon (about {_days(days_left)} left)"
+        return f"🟢 Fresh (about {_days(days_left)} left)"
+
+    return UNKNOWN_FRESHNESS
 
 def calculate_waste_reduction(recipes_generated, ingredients_used):
     """Calculate waste reduction score"""
@@ -448,7 +503,16 @@ REASONING_MODEL_PREFIXES = ("openai/gpt-oss",)
 
 
 def build_recipe_prompt(ingredients, health_mode=None, cuisine=None, budget=None):
-    """The instruction sent to Groq, asking for the plain-text recipe layout."""
+    """The instruction sent to Groq, asking for the plain-text recipe layout.
+
+    A preference left at its "no choice" value ("Any" cuisine, "No Preference"
+    budget) is not sent at all, so the model is never told to make "Any
+    cuisine" or to stay within a budget nobody picked.
+    """
+    health_mode = normalise_choice(health_mode)
+    cuisine = normalise_choice(cuisine)
+    budget = normalise_choice(budget)
+
     health_instruction = (
         f"This recipe should be suitable for a {health_mode.replace('_', ' ')} diet."
         if health_mode else ""
@@ -637,6 +701,10 @@ def generate_recipe_with_fallback(client, ingredients, health_mode=None, cuisine
         "api_errors" (every attempt) and "api_error_message" (plain language,
         safe to show to the user).
     """
+    health_mode = normalise_choice(health_mode)
+    cuisine = normalise_choice(cuisine)
+    budget = normalise_choice(budget)
+
     if not ingredients:
         logger.warning("No ingredients provided")
         recipe = get_fallback_recipe(health_mode=health_mode, budget=budget)
@@ -706,6 +774,24 @@ def generate_recipe_with_fallback(client, ingredients, health_mode=None, cuisine
     return _offline_recipe_result(ingredients, health_mode, budget, errors)
 
 # Edge Case Validators
+NON_FOOD_WORDS = ("plate", "table", "hand", "camera", "flash")
+
+
+def is_non_food_item(ingredient):
+    """True when the name is a non-food thing, matched as a whole word only.
+
+    Substring matching dropped real ingredients ("vegetable" contains "table"),
+    so each word is matched on its own boundaries, with an optional plural.
+    """
+    text = str(ingredient or "")
+    for word in NON_FOOD_WORDS:
+        # a hyphenated compound ("flash-fried tofu") is its own word, not the
+        # standalone object, so the boundaries exclude hyphens too
+        if re.search(rf"(?<![\w-]){re.escape(word)}s?(?![\w-])", text, re.IGNORECASE):
+            return True
+    return False
+
+
 def validate_ingredients_list(ingredients):
     """
     Validate and clean ingredients list
@@ -721,9 +807,9 @@ def validate_ingredients_list(ingredients):
         msg = f"🔍 Too many items ({len(ingredients)}). Using top items for better recipes..."
         return True, msg, ingredients[:12]
     
-    # Filter out obvious non-food items
-    non_food = ["plate", "table", "hand", "camera", "flash"]
-    filtered = [i for i in ingredients if not any(nf in i.lower() for nf in non_food)]
+    # Filter out obvious non-food items, matching whole words only, so a
+    # real ingredient such as "vegetable" is not dropped for containing "table"
+    filtered = [i for i in ingredients if not is_non_food_item(i)]
     
     if not filtered:
         return False, "❌ No valid food items found. Please check image.", []

@@ -15,7 +15,6 @@ Features:
 
 import streamlit as st
 from PIL import Image
-import html
 import io
 import base64
 import os
@@ -24,6 +23,12 @@ import logging
 from datetime import datetime
 
 # Import utility modules
+from app_logic import (
+    apply_detection_result,
+    ingredient_tags_html,
+    recipe_request_signature,
+    should_generate,
+)
 from utils import (
     get_groq_client,
     detect_ingredients_from_image,
@@ -326,6 +331,9 @@ def init_session():
         "detection_error": None,
         "item_details": [],
         "api_status": "checking",
+        # The request the shown recipes were generated for, so a rerun does not
+        # call the API again for a request that has not changed.
+        "recipe_request_signature": None,
     }
     
     for key, value in defaults.items():
@@ -367,10 +375,8 @@ def display_ingredients_as_tags(ingredients):
         st.info("No ingredients to display")
         return
     
-    tags = "".join(
-        f"<span class='ingredient-tag'>{html.escape(str(ingredient))}</span>"
-        for ingredient in ingredients
-    )
+    # Every name is escaped in ingredient_tags_html before it reaches the HTML
+    tags = ingredient_tags_html(ingredients)
     st.markdown(f"<div class='ingredient-tag-wrap'>{tags}</div>", unsafe_allow_html=True)
 
 def safe_api_call(func, fallback_value=None):
@@ -484,13 +490,9 @@ def page_analyze_fridge():
                     else:
                         detection = detect_ingredients_from_image(client, base64_img)
                     
-                    st.session_state.detected_ingredients = detection.get("items", [])
-                    st.session_state.detection_confidence = detection.get("confidence", 0.0)
-                    st.session_state.detection_message = detection.get("message", "")
-                    st.session_state.detection_ok = bool(detection.get("valid"))
-                    st.session_state.detection_error = detection.get("error")
-                    st.session_state.item_details = detection.get("item_details", [])
-                    st.session_state.detection_file = uploaded_file.name
+                    # A new photo is a new list: this also clears the edits
+                    # made for the previous photo.
+                    apply_detection_result(st.session_state, detection, uploaded_file.name)
                 
                 if st.session_state.detection_ok and st.session_state.detected_ingredients:
                     st.session_state.page = "Edit Ingredients"
@@ -548,11 +550,16 @@ def page_edit_ingredients():
     # Manual input section
     st.markdown("### Add or Edit Ingredients")
     
+    if "ingredients_text" not in st.session_state:
+        st.session_state.ingredients_text = "\n".join(
+            st.session_state.edited_ingredients or st.session_state.detected_ingredients or []
+        )
+
     manual_input = st.text_area(
         "Enter ingredients (one per line):",
-        value="\n".join(st.session_state.edited_ingredients or st.session_state.detected_ingredients or []),
         height=150,
-        placeholder="Tomato\nOnion\nGarlic\n..."
+        placeholder="Tomato\nOnion\nGarlic\n...",
+        key="ingredients_text",
     )
     
     # Process ingredients
@@ -660,22 +667,34 @@ def page_generate_recipes():
     
     st.markdown(f"**Using ingredients:** {', '.join(ingredients)}")
     
-    # Generate recipes
-    with st.spinner("👨‍🍳 Generating recipes..."):
-        client = get_groq_client()
-        
-        health_mode_normalized = st.session_state.health_mode.lower().replace(" ", "_") if st.session_state.health_mode != "None" else None
-        
-        recipe = generate_recipe_with_fallback(
-            client,
-            ingredients,
-            health_mode=health_mode_normalized,
-            cuisine=st.session_state.cuisine_pref,
-            budget=st.session_state.budget_mode
-        )
-        
-        st.session_state.generated_recipes = [recipe] if recipe else []
-        st.session_state.total_recipes += 1
+    # Generate only when the request actually changed, or the user asked again,
+    # so a plain rerun neither calls the API nor moves the counters
+    health_mode_normalized = st.session_state.health_mode.lower().replace(" ", "_") if st.session_state.health_mode != "None" else None
+    request_signature = recipe_request_signature(
+        ingredients,
+        health_mode_normalized,
+        st.session_state.cuisine_pref,
+        st.session_state.budget_mode,
+    )
+    asked_again = bool(st.session_state.pop("regenerate_requested", False))
+
+    if should_generate(
+        st.session_state.get("recipe_request_signature"), request_signature, asked_again
+    ):
+        with st.spinner("👨‍🍳 Generating recipes..."):
+            client = get_groq_client()
+
+            recipe = generate_recipe_with_fallback(
+                client,
+                ingredients,
+                health_mode=health_mode_normalized,
+                cuisine=st.session_state.cuisine_pref,
+                budget=st.session_state.budget_mode
+            )
+
+            st.session_state.generated_recipes = [recipe] if recipe else []
+            st.session_state.recipe_request_signature = request_signature
+            st.session_state.total_recipes += 1
     
     # Display recipes
     if st.session_state.generated_recipes:
@@ -739,9 +758,9 @@ def page_generate_recipes():
     
     with col1:
         if st.button("🔄 Generate Another", use_container_width=True):
-            with st.spinner("Generating..."):
-                # Similar to above but regenerate
-                pass
+            # Ask for one fresh recipe on the next run, keeping the counters in step
+            st.session_state.regenerate_requested = True
+            st.rerun()
     
     with col2:
         if st.button("✏️ Edit Ingredients", use_container_width=True):

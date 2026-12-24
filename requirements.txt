@@ -1,6 +1,7 @@
-streamlit
-Pillow
-python-dotenv
-groq
-imagehash
-fpdf
+streamlit==1.65.0
+Pillow==12.3.0
+python-dotenv==1.2.4
+groq==1.7.0
+imagehash==5.0.3
+fpdf==1.7.2
+pandas==2.3.3
