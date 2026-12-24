@@ -20,7 +20,7 @@ import base64
 import os
 from dotenv import load_dotenv
 import logging
-from datetime import datetime
+from datetime import date, datetime
 
 # Import utility modules
 from app_logic import (
@@ -40,6 +40,8 @@ from utils import (
     calculate_waste_reduction
 )
 import nutrition
+import pantry
+import expiry_reader
 from barcode import ingredient_label, lookup_barcode
 
 # Setup logging
@@ -341,6 +343,11 @@ def init_session():
         "barcode_flash": None,
         # An ingredient waiting to be added before the text area is drawn
         "pending_ingredient_add": None,
+        # The last pack photo read, kept so the form below it can be filled in
+        "pack_read": None,
+        # A one-line confirmation shown once at the top of the pantry page
+        "pantry_flash": None,
+        "pantry_import_report": None,
     }
     
     for key, value in defaults.items():
@@ -502,11 +509,453 @@ def page_home():
             </div>
             """, unsafe_allow_html=True)
     
+    # What is about to go off, from the pantry
+    render_use_tonight()
+
     # Call to action
     st.markdown("---")
     if st.button("🚀 Get Started", use_container_width=True, key="start_btn"):
         st.session_state.page = "Analyze Fridge"
         st.rerun()
+
+# ============================================================================
+# PANTRY
+# ============================================================================
+
+@st.cache_resource(show_spinner=False)
+def get_pantry_store():
+    """One pantry for the app, backed by the local SQLite file."""
+    return pantry.PantryStore()
+
+
+def _friendly_date(value, today=None):
+    """A date as people say it, with the year only when it is not this one."""
+    day = pantry.to_date(value)
+    if not day:
+        return "no date"
+    today = pantry.to_date(today) or date.today()
+    if day.year == today.year:
+        return day.strftime("%d %b").lstrip("0")
+    return day.strftime("%d %b %Y").lstrip("0")
+
+
+def _shelf_life_line(store, name):
+    """The default the app would use for this item, in one sentence."""
+    days, key = pantry.shelf_life_days(name, store.shelf_life_overrides())
+    which = pantry.SHELF_LIFE_LABELS.get(key, "anything else") if key else "anything else"
+    return f"{days} days for {which.lower()}"
+
+
+def render_use_tonight():
+    """The home-page list of what to cook first, and the button that cooks it."""
+    st.markdown("---")
+    st.markdown("### 🕒 Use these tonight")
+
+    try:
+        store = get_pantry_store()
+        items = store.items()
+    except Exception as exc:  # a broken pantry file must not take the home page down
+        logger.error("Pantry could not be opened: %s", exc)
+        st.caption("The pantry could not be opened just now.")
+        return
+
+    tonight = pantry.use_tonight(items)
+    if not tonight:
+        if items:
+            st.caption(
+                "Nothing in the pantry is close to its date yet. "
+                f"{len(items)} item{'s' if len(items) != 1 else ''} in the pantry."
+            )
+        else:
+            st.caption("The pantry is empty. Add what is in the kitchen on the Pantry page.")
+        return
+
+    for row in tonight:
+        if row["flag"]:
+            st.markdown(f"- **{row['name']}** - {row['label']}")
+        else:
+            st.markdown(f"- {row['name']} - {row['label']}")
+    st.caption(
+        "These are dates, not a verdict on the food. Check anything that has passed its date before you use it."
+    )
+
+    if st.button("🍳 Cook these tonight", use_container_width=True, key="cook_tonight_btn"):
+        ingredients = pantry.recipe_ingredients(items)
+        if ingredients:
+            st.session_state.edited_ingredients = ingredients
+            st.session_state.ingredients_text = "\n".join(ingredients)
+            st.session_state.page = "Generate Recipes"
+            st.rerun()
+        else:
+            st.warning("There is nothing in the pantry to cook with yet.")
+
+
+def _pack_confirmation(store, result):
+    """Show what was read off the pack and let the user fix it before saving."""
+    st.markdown("##### Check what was read")
+    if result.get("ok"):
+        st.success(result.get("message") or "Read the pack.")
+        if result.get("printed_date"):
+            kind = str(result.get("date_kind") or "none").replace("_", " ")
+            st.caption(f'Printed on the pack: "{result["printed_date"]}"' + (f" · {kind}" if kind != "none" else ""))
+        if result.get("note"):
+            st.caption(result["note"])
+        if result.get("confidence") is not None and result.get("confidence") < 0.5:
+            st.warning("The model was not sure about this one. Check the name and the date below.")
+    else:
+        st.warning(result.get("message") or "That pack could not be read.")
+        st.caption(
+            "You can still add the item below: the date is filled in from the default shelf life "
+            "for that item, and you can change it."
+        )
+
+    read_date = pantry.to_date(result.get("date"))
+    packed_on = pantry.to_date(result.get("packed_on"))
+    added_on = date.today()
+    name_default = result.get("item_name") or ""
+    # A packing date is counted from, not used as the date it goes off.
+    default_from = packed_on or added_on
+    default_date = read_date or pantry.to_date(
+        pantry.default_expiry(name_default, default_from, store.shelf_life_overrides())
+    )
+
+    # A new photo is a new form: the keys carry the read, so the fields refill
+    # with what this pack said instead of keeping the last pack's values.
+    token = abs(
+        hash(
+            (
+                result.get("photo") or "",
+                result.get("printed_date") or "",
+                result.get("item_name") or "",
+                result.get("packed_on") or "",
+            )
+        )
+    )
+    with st.form(f"pantry_pack_form_{token}"):
+        name = st.text_input("Item", value=name_default, key=f"pack_name_{token}")
+        quantity = st.text_input(
+            "Quantity, if the pack says (optional)", value="", key=f"pack_quantity_{token}"
+        )
+        expiry = st.date_input("Use by", value=default_date, key=f"pack_expiry_{token}")
+        if packed_on and not read_date:
+            st.caption(
+                f"The date on the pack is when it was made ({_friendly_date(packed_on)}), so the "
+                "default is counted from that day."
+            )
+        st.caption(
+            f"Default shelf life for this item: {_shelf_life_line(store, name or name_default)}. "
+            "Change the date if the pack says something else."
+        )
+        saved = st.form_submit_button("Add to the pantry", use_container_width=True)
+
+    if saved:
+        clean_name = name.strip()
+        if not clean_name:
+            st.error("Give the item a name first.")
+            return
+        source = "printed" if read_date and expiry == read_date else (
+            "default" if expiry == default_date else "typed"
+        )
+        store.add(
+            name=clean_name,
+            quantity=quantity,
+            added_on=added_on,
+            expiry=expiry,
+            expiry_source=source,
+            note=(f'read from the pack as "{result.get("printed_date")}"' if result.get("printed_date") else None),
+        )
+        st.session_state.pantry_flash = (
+            f"Added {clean_name} to the pantry, date {_friendly_date(expiry)} ({source})."
+        )
+        st.session_state.pack_read = None
+        st.rerun()
+
+
+def _pack_reader(store):
+    """Photo of a pack in, item and date out, with the user confirming."""
+    st.markdown("#### 📷 Read the date off a pack")
+    st.caption(
+        "Photograph the packet with the printed date in view. The same Groq vision model that "
+        "reads your fridge reads the name and the date, and you check both before they are saved."
+    )
+
+    photo = st.file_uploader(
+        "Photo of the pack", type=["jpg", "jpeg", "png"], key="pantry_pack_photo"
+    )
+    if photo is not None:
+        image = None
+        try:
+            image = Image.open(photo)
+            st.image(image, width=260)
+        except Exception as exc:
+            logger.error("Pack photo could not be opened: %s", exc)
+            st.error("That file could not be opened as a photo. Try a JPEG or PNG.")
+
+        if image is not None and st.button("🔎 Read the date", key="pantry_read_btn"):
+            with st.spinner("Reading the pack..."):
+                client = get_groq_client()
+                base64_img = image_to_base64(image)
+                result = expiry_reader.read_pack_date(client, base64_img)
+            result["photo"] = photo.name
+            st.session_state.pack_read = result
+
+    result = st.session_state.get("pack_read")
+    if result:
+        _pack_confirmation(store, result)
+
+
+def _manual_add(store):
+    """Adding an item by hand, including a date the user types off the pack."""
+    st.markdown("#### ✍️ Add an item by hand")
+    with st.form("pantry_manual_form"):
+        name = st.text_input("Item", key="manual_name", placeholder="Paneer")
+        quantity = st.text_input(
+            "Quantity, if known (optional)", key="manual_quantity", placeholder="200 g"
+        )
+        added_on = st.date_input("Date it went in", value=date.today(), key="manual_added")
+        printed = st.text_input(
+            "Date printed on the pack (optional)",
+            key="manual_printed",
+            placeholder="12/03/27, 05/2027 or 12 JAN 2027",
+        )
+        use_default = st.checkbox(
+            "No readable date - use the default shelf life", value=True, key="manual_use_default"
+        )
+        st.caption(
+            "Defaults are per item and can be changed further down this page. "
+            "Milk 3 days, paneer 4, curd 5, bread 4, eggs 21, onions 14, tomatoes 5, "
+            "leafy greens 3, and 5 days for anything else."
+        )
+        submitted = st.form_submit_button("Add to the pantry", use_container_width=True)
+
+    if not submitted:
+        return
+
+    clean_name = name.strip()
+    if not clean_name:
+        st.error("Give the item a name first.")
+        return
+
+    typed = printed.strip()
+    if typed:
+        read = expiry_reader.parse_printed_date(typed, today=added_on)
+        if not read["date"]:
+            st.error(
+                f'"{typed}" is not a date this app can read. Try 12/03/27, 05/2027, '
+                "12 JAN 2027 or 2027-03-12, or leave the box empty to use the default shelf life."
+            )
+            return
+        expiry = read["date"]
+        source = "printed"
+        st.session_state.pantry_flash = (
+            f"Added {clean_name} to the pantry, date {_friendly_date(expiry)} "
+            f'(read from "{typed}").'
+        )
+        if read["ambiguous"]:
+            st.session_state.pantry_flash += " " + read["note"]
+    elif use_default:
+        expiry = pantry.to_date(
+            pantry.default_expiry(clean_name, added_on, store.shelf_life_overrides())
+        )
+        source = "default"
+        st.session_state.pantry_flash = (
+            f"Added {clean_name} to the pantry with the default shelf life "
+            f"({_shelf_life_line(store, clean_name)}), so {_friendly_date(expiry)}."
+        )
+    else:
+        st.error("Either type the date printed on the pack, or tick the box to use the default shelf life.")
+        return
+
+    store.add(
+        name=clean_name,
+        quantity=quantity,
+        added_on=added_on,
+        expiry=expiry,
+        expiry_source=source,
+    )
+    st.rerun()
+
+
+def _pantry_item_rows(store, items):
+    """Every item with its days left, and the controls to fix or remove it."""
+    for item in items:
+        row = pantry.describe(item)
+        columns = st.columns([2.2, 1.5, 2.0, 0.9])
+        with columns[0]:
+            line = f"**{row['name']}**"
+            if row.get("quantity"):
+                line += f" · {row['quantity']}"
+            st.markdown(line)
+            st.caption(f"in on {_friendly_date(row.get('added_on'))}")
+        with columns[1]:
+            st.markdown(_friendly_date(row.get("expiry_on")))
+        with columns[2]:
+            if row["flag"]:
+                st.markdown(f"⚠️ {row['label']}")
+            else:
+                st.caption(row["label"])
+        with columns[3]:
+            with st.expander("Edit"):
+                with st.form(f"pantry_edit_{row['id']}"):
+                    new_name = st.text_input("Item", value=row["name"], key=f"edit_name_{row['id']}")
+                    new_quantity = st.text_input(
+                        "Quantity", value=row.get("quantity") or "", key=f"edit_qty_{row['id']}"
+                    )
+                    no_date = st.checkbox(
+                        "No date on it",
+                        value=row.get("expiry_on") is None,
+                        key=f"edit_nodate_{row['id']}",
+                    )
+                    new_expiry = st.date_input(
+                        "Use by",
+                        value=pantry.to_date(row.get("expiry_on")) or date.today(),
+                        key=f"edit_expiry_{row['id']}",
+                    )
+                    save = st.form_submit_button("Save")
+                    remove = st.form_submit_button("Remove from pantry")
+
+                if save:
+                    try:
+                        store.update(
+                            row["id"],
+                            name=new_name,
+                            quantity=new_quantity,
+                            expiry_on=None if no_date else new_expiry,
+                            expiry_source="none" if no_date else (
+                                row.get("expiry_source") or "typed"
+                            ),
+                        )
+                        st.session_state.pantry_flash = f"Saved {new_name.strip()}."
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+                if remove:
+                    store.remove(row["id"])
+                    st.session_state.pantry_flash = f"Removed {row['name']} from the pantry."
+                    st.rerun()
+
+
+def _shelf_life_editor(store):
+    """The default days for each kind of item, editable and saved."""
+    with st.expander("⚙️ Default shelf life, in days"):
+        st.caption(
+            "These are used only when a pack has no readable date. Change any number and save; "
+            "the saved numbers are used for items you add from then on."
+        )
+        rows = pantry.shelf_life_table(store.shelf_life_overrides())
+        with st.form("pantry_shelf_life_form"):
+            values = {}
+            columns = st.columns(3)
+            for index, row in enumerate(rows):
+                values[row["key"]] = columns[index % 3].number_input(
+                    row["label"],
+                    min_value=1,
+                    max_value=365,
+                    value=int(row["days"]),
+                    key=f"shelf_life_{row['key']}",
+                )
+            saved = st.form_submit_button("Save defaults")
+        if saved:
+            store.set_shelf_life_overrides(values)
+            st.session_state.pantry_flash = "Saved the default shelf life."
+            st.rerun()
+
+
+def _pantry_transfer(store):
+    """Export the pantry to JSON, or bring one back in."""
+    with st.expander("💾 Keep a copy: export and import"):
+        st.caption(
+            "The pantry is a file on the server that runs this app, not an account. It survives "
+            "moving between pages and a browser refresh, and it is wiped when the app is "
+            "redeployed or restarted. Download it here before that happens and import it back "
+            "afterwards."
+        )
+        st.download_button(
+            "⬇️ Download the pantry as JSON",
+            data=store.export_json(),
+            file_name=f"fridgefusion-pantry-{date.today().isoformat()}.json",
+            mime="application/json",
+            key="pantry_export_btn",
+        )
+
+        upload = st.file_uploader("Import a pantry JSON file", type=["json"], key="pantry_import_file")
+        mode_label = st.radio(
+            "When importing",
+            ["Add to what is here", "Replace everything"],
+            horizontal=True,
+            key="pantry_import_mode",
+        )
+        if upload is not None and st.button("Import this file", key="pantry_import_btn"):
+            report = store.import_json(
+                upload.getvalue(),
+                mode="replace" if mode_label == "Replace everything" else "merge",
+            )
+            st.session_state.pantry_import_report = report
+            st.rerun()
+
+        report = st.session_state.get("pantry_import_report")
+        if report:
+            if report.get("error"):
+                st.error(report["error"])
+            else:
+                st.success(
+                    f"Imported {report['imported']} item"
+                    f"{'s' if report['imported'] != 1 else ''}"
+                    + (f", skipped {report['skipped']}" if report.get("skipped") else "")
+                    + (", replacing what was there" if report.get("mode") == "replace" else ", added to what was there")
+                    + "."
+                )
+                for problem in report.get("problems") or []:
+                    st.caption(problem)
+
+
+def page_pantry():
+    st.markdown("<h2>🧺 Pantry</h2>", unsafe_allow_html=True)
+
+    flash = st.session_state.pop("pantry_flash", None)
+    if flash:
+        st.success(flash)
+
+    try:
+        store = get_pantry_store()
+        items = store.items()
+    except Exception as exc:
+        logger.error("Pantry could not be opened: %s", exc)
+        st.error("The pantry file could not be opened, so nothing can be listed right now.")
+        return
+
+    st.caption(
+        "This is a file on the server that runs the app, not an account you sign in to. It keeps "
+        "everything you add here across pages and a browser refresh, and it is wiped when the app "
+        "is redeployed or restarted. Export it below if you want to keep it."
+    )
+
+    flagged = [row for row in (pantry.describe(item) for item in items) if row["flag"]]
+    if flagged:
+        names = ", ".join(f"{row['name']} ({row['label']})" for row in flagged[:5])
+        more = f" and {len(flagged) - 5} more" if len(flagged) > 5 else ""
+        st.warning(f"⏰ Within 2 days of their date: {names}{more}.")
+
+    tab_photo, tab_manual = st.tabs(["📷 From a pack photo", "✍️ By hand"])
+    with tab_photo:
+        _pack_reader(store)
+    with tab_manual:
+        _manual_add(store)
+
+    st.markdown("---")
+    st.markdown(f"#### In the pantry ({len(items)})")
+    if items:
+        _pantry_item_rows(store, items)
+        st.caption(
+            "Days left are counted from today. A date passing is not proof the food is bad, "
+            "so check anything the app flags."
+        )
+    else:
+        st.info("Nothing in the pantry yet. Add the first item above.")
+
+    _shelf_life_editor(store)
+    _pantry_transfer(store)
+
 
 # ============================================================================
 # PAGE: ANALYZE FRIDGE
@@ -918,6 +1367,7 @@ def render_sidebar():
     
     pages = {
         "🏠 Home": "Home",
+        "🧺 Pantry": "Pantry",
         "📸 Analyze Fridge": "Analyze Fridge",
         "✏️ Edit Ingredients": "Edit Ingredients",
         "🍲 Generate Recipes": "Generate Recipes"
@@ -961,6 +1411,8 @@ def main():
     # Route to correct page
     if st.session_state.page == "Home":
         page_home()
+    elif st.session_state.page == "Pantry":
+        page_pantry()
     elif st.session_state.page == "Analyze Fridge":
         page_analyze_fridge()
     elif st.session_state.page == "Edit Ingredients":

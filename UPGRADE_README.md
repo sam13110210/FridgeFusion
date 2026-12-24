@@ -296,6 +296,64 @@ Tests: `python3 -m unittest tests.test_recipe_errors -v`
 
 ---
 
+## 🧺 Pantry and the date on the pack
+
+The pantry is what makes this a weekly app rather than a one-off scan. Each item
+keeps its name, a quantity if the pack gives one, the date it went in, and the
+date it goes off.
+
+**Adding an item**
+
+- **From a pack photo.** Photograph the packet with the printed date in view. The
+  same Groq vision model that reads your fridge reads the product name and copies
+  the date exactly as printed. The app then works out what that date means, shows
+  it, and you confirm or correct it before it is saved. If the pack has no readable
+  date, the app says so and fills the date in from the default shelf life instead.
+- **By hand.** Type the name, and either type the printed date (`12/03/27`,
+  `05/2027`, `12 JAN 2027`, `2027-03-12`) or tick the box to use the default.
+
+**Dates it understands**
+
+`dd/mm/yyyy`, `dd-mm-yy`, `dd.mm.yyyy`, `mm/yyyy` (read as the last day of that
+month), `yyyy-mm-dd`, `12 JAN 2027`, `JAN 2027`, `12/26`, and the same with
+`BEST BEFORE`, `BEST BEFORE END`, `USE BY`, `EXP` or `MFG` in front. Indian packs
+print day first, so an ambiguous `12/03/27` is read as 12 March 2027 and the app
+says so, because a month-first pack would mean 3 December. A packing date is not
+used as an expiry date: the shelf life is counted from it instead. Dates that are
+not real (`31/02/2027`) or far outside the plausible range are refused rather than
+guessed.
+
+**Default shelf life, when a pack has no date**
+
+Milk 3 days, paneer 4, curd 5, bread 4, eggs 21, onions 14, tomatoes 5, leafy
+greens 3, and 5 days for anything else. Every number is editable on the Pantry
+page, and the saved numbers are used for items added afterwards.
+
+**The countdown**
+
+Each item shows the days left. Anything within 2 days is flagged, and the wording
+stays on the date: "goes off tomorrow, check it", "date passed 2 days ago, check
+it". The app never claims food has spoiled, because a date cannot tell it that.
+
+**Use these tonight**
+
+The home page lists the items closest to their date, with a button that starts a
+recipe from them, the ones about to go off first.
+
+**Where the pantry is kept**
+
+A local SQLite file, `data/pantry.db`, in the app's own folder. It survives moving
+between pages and a browser refresh. Streamlit Community Cloud wipes the folder
+when the app is redeployed or its container restarts, so the app says this on the
+page and the pantry can be downloaded as JSON and imported back. It is a file, not
+an account.
+
+Tests: `python3 -m unittest tests.test_pantry -v` (storage, export/import, every
+date format and failure path, the shelf-life defaults, the countdown wording, and
+the pack reader with a stubbed model).
+
+---
+
 ## 📝 License
 
 Open source - MIT License

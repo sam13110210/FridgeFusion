@@ -2,3 +2,5 @@
 __pycache__/
 *.pyc
 data/barcode_cache.json
+data/pantry.db
+data/pantry.db-journal
